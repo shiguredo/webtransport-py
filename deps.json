@@ -1,6 +1,6 @@
 {
   "ngtcp2": {
-    "ref": "9979c9cee96b582b525c6b703d49f3712a67273b",
+    "ref": "b6cb618fa5f405beade1c6389824a7fbc17d912c",
     "url": "https://github.com/ngtcp2/ngtcp2"
   },
   "nghttp3": {
@@ -8,7 +8,7 @@
     "url": "https://github.com/ngtcp2/nghttp3"
   },
   "nghttp2": {
-    "ref": "67b053d058e4d5cc304a6a2f16c344d99253e31f",
+    "ref": "98de0420a782548be2c09492788a1d51da8b51c6",
     "url": "https://github.com/nghttp2/nghttp2-v2"
   },
   "aws-lc": {
