@@ -603,6 +603,11 @@ bool QuicConnection::initialize_client(const std::string& local_host,
       config_.max_stream_data_bidi_remote;
   params.initial_max_stream_data_uni = config_.max_stream_data_uni;
   params.max_idle_timeout = config_.idle_timeout_ns;
+  // マイグレーション中は新しい DCID の activate と旧 DCID の retire が
+  // 連続する。既定値 2 では経路検証の中断と再開の間に CID が枯渇し、
+  // ngtcp2 が新しいパスへの移行を保留したまま旧パスへ送り続けることが
+  // あるため、余裕を持たせる
+  params.active_connection_id_limit = 4;
 
   // RESET_STREAM_AT の受信対応を広告する (draft-ietf-quic-reliable-stream-reset-10
   // Section 3。送出・受信の両方で必要。詳細は reset_stream のコメント参照)
@@ -729,6 +734,11 @@ bool QuicConnection::initialize_server() {
       config_.max_stream_data_bidi_remote;
   params.initial_max_stream_data_uni = config_.max_stream_data_uni;
   params.max_idle_timeout = config_.idle_timeout_ns;
+  // マイグレーション中は新しい DCID の activate と旧 DCID の retire が
+  // 連続する。既定値 2 では経路検証の中断と再開の間に CID が枯渇し、
+  // ngtcp2 が新しいパスへの移行を保留したまま旧パスへ送り続けることが
+  // あるため、余裕を持たせる
+  params.active_connection_id_limit = 4;
   params.original_dcid_present = 1;
 
   // RESET_STREAM_AT の受信対応を広告する (draft-ietf-quic-reliable-stream-reset-10
@@ -875,6 +885,11 @@ bool QuicConnection::initialize_server_from_packet(
       config_.max_stream_data_bidi_remote;
   params.initial_max_stream_data_uni = config_.max_stream_data_uni;
   params.max_idle_timeout = config_.idle_timeout_ns;
+  // マイグレーション中は新しい DCID の activate と旧 DCID の retire が
+  // 連続する。既定値 2 では経路検証の中断と再開の間に CID が枯渇し、
+  // ngtcp2 が新しいパスへの移行を保留したまま旧パスへ送り続けることが
+  // あるため、余裕を持たせる
+  params.active_connection_id_limit = 4;
   params.original_dcid_present = 1;
 
   // RESET_STREAM_AT の受信対応を広告する (draft-ietf-quic-reliable-stream-reset-10
