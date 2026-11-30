@@ -6,14 +6,14 @@ asyncio と UDP を使用した高レベル HTTP/3 クライアント実装。
 import asyncio
 import logging
 import socket
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Any, Self
 
 from webtransport._h3_uni_streams import bind_http3_uni_streams, open_http3_uni_streams
 from webtransport._udp_socket import (
     client_timeout_seconds,
     destination_for_packet,
     normalize_addr,
-    recv_datagram,
+    recv_datagrams_any,
     resolve_remote,
     send_pending_packets,
 )
@@ -93,6 +93,10 @@ class Client:
         self._quic_connection: quic_low.Connection | None = None
         self._http3_connection: http3_low.Connection | None = None
         self._socket: socket.socket | None = None
+        # マイグレーション前のソケットとそのローカルアドレス。移行後も
+        # 旧パスからの NEW_CONNECTION_ID や ACK を受け取れるよう close()
+        # まで保持する
+        self._retired_sockets: list[tuple[socket.socket, tuple[str, int]]] = []
         # bind 後のローカルアドレス (host, port)
         self._local_addr: tuple[str, int] | None = None
         # 接続中のリモートアドレス (数値 IP。試行ごとに設定する)
@@ -294,7 +298,8 @@ class Client:
         パケットの処理時刻は ngtcp2 の RTT 計測にも使われるため、読むのが
         遅れると RTT が過大に見積もられ pacing と PTO も過大になる。
 
-        待機には `recv_datagram` を使う。`asyncio.wait_for` で
+        待機には `recv_datagrams_any` を使い、移行後は旧ソケットも同時に
+        待つ。`asyncio.wait_for` で
         `loop.sock_recvfrom` を包むと、macOS の kqueue セレクタでタイム
         アウト時にパケットの読み取り可能通知が失われる
         (src/webtransport/_udp_socket.py の `wait_socket_readable` 参照)。
@@ -307,20 +312,56 @@ class Client:
         if self._local_addr is None:
             return 0
 
-        result = await recv_datagram(self._socket, timeout)
-        if result is None:
+        # 移行後は旧ソケットも維持し、旧パスからの NEW_CONNECTION_ID や
+        # ACK を受け取れるようにする
+        sockets = [self._socket]
+        sockets.extend(old_socket for old_socket, _ in self._retired_sockets)
+        results = await recv_datagrams_any(sockets, timeout)
+        if not results:
             return 0
-        data, raw_remote = result
 
         received = 0
-        while True:
-            remote = self._normalize_addr(raw_remote)
-            self._quic_connection.receive(data, self._local_addr, remote)
-            received += 1
-            try:
-                data, raw_remote = self._socket.recvfrom(65535)
-            except BlockingIOError, InterruptedError:
-                return received
+        for data, raw_remote, sock in results:
+            received += self._deliver_received(sock, data, raw_remote)
+
+        # 受信済みのソケットから読み切れる分をまとめて読む
+        for sock in {sock for _, _, sock in results}:
+            while True:
+                try:
+                    data, raw_remote = sock.recvfrom(65535)
+                except BlockingIOError, InterruptedError:
+                    break
+                received += self._deliver_received(sock, data, raw_remote)
+        return received
+
+    def _deliver_received(
+        self, sock: socket.socket, data: bytes, raw_remote: tuple[Any, ...]
+    ) -> int:
+        """受信した 1 パケットを ngtcp2 に渡す
+
+        ソケットごとのローカルアドレスを使う。旧ソケット由来のパケットは
+        移行前のパスとして渡し、ngtcp2 に旧パスからの受信として扱わせる。
+
+        Returns:
+            処理したパケット数 (常に 1)
+        """
+        if self._quic_connection is None:
+            return 0
+        local = self._local_addr_for_socket(sock)
+        if local is None:
+            return 0
+        remote = self._normalize_addr(raw_remote)
+        self._quic_connection.receive(data, local, remote)
+        return 1
+
+    def _local_addr_for_socket(self, sock: socket.socket) -> tuple[str, int] | None:
+        """ソケットに対応するローカルアドレスを返す"""
+        if sock is self._socket:
+            return self._local_addr
+        for old_socket, old_local in self._retired_sockets:
+            if old_socket is sock:
+                return old_local
+        return None
 
     def _timeout_seconds(self) -> float:
         """QUIC の次のタイムアウトまでの秒数を返す
@@ -876,11 +917,15 @@ class Client:
             return False
 
         old_socket = self._socket
+        old_local_addr = self._local_addr
         self._socket = new_socket
         self._local_addr = new_local
 
-        if old_socket is not None:
-            old_socket.close()
+        if old_socket is not None and old_local_addr is not None:
+            # 旧ソケットは閉じずに保持する。サーバーは経路検証が完了するまで
+            # 旧パスへ送ることがあり、旧パス宛の NEW_CONNECTION_ID を取り
+            # こぼすと CID の補充が止まって移行が完了しないため
+            self._retired_sockets.append((old_socket, old_local_addr))
 
         await self._send_pending()
         return True
@@ -911,6 +956,10 @@ class Client:
             if self._socket is not None:
                 self._socket.close()
                 self._socket = None
+            # 移行で保持した旧ソケットもここで回収する (FD リークを防ぐ)
+            for old_socket, _ in self._retired_sockets:
+                old_socket.close()
+            self._retired_sockets.clear()
 
     async def __aenter__(self) -> Self:
         """非同期コンテキストマネージャーのエントリーポイント"""

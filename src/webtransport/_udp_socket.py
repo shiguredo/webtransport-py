@@ -1,9 +1,9 @@
 """UDP ソケットの待機・受信とアドレス正規化
 
 `quic` / `h3` / `http3` の Client / Server が共有する受信ヘルパー
-(`wait_socket_readable` / `recv_datagram`) と、`recvfrom` / `getsockname` が
-返すアドレスの正規化・送信先の決定 (`normalize_addr` /
-`destination_for_packet`) を置く。
+(`wait_socket_readable` / `recv_datagram` / `recv_datagrams_any`) と、
+`recvfrom` / `getsockname` が返すアドレスの正規化・送信先の決定
+(`normalize_addr` / `destination_for_packet`) を置く。
 """
 
 import asyncio
@@ -174,6 +174,59 @@ async def recv_datagram(
     except BlockingIOError, InterruptedError:
         # 待機中に別の処理が読み取った場合に備える
         return None
+
+
+async def recv_datagrams_any(
+    sockets: list[socket.socket],
+    timeout: float,
+) -> list[tuple[bytes, tuple[Any, ...], socket.socket]]:
+    """複数ソケットのいずれかからデータグラムを受信する
+
+    コネクションマイグレーション後も旧ソケットを維持するため、現行
+    ソケットと旧ソケットを同時に待つ。いずれかが読み取り可能になり次第、
+    その時点で受信できた分をまとめて返す。
+
+    Args:
+        sockets: 非ブロッキングの UDP ソケット (1 件以上)
+        timeout: 最初の 1 件を待つ上限 (秒)
+
+    Returns:
+        (受信データ, 送信元アドレス, 受信ソケット) のリスト。
+        timeout までに受信できなければ空リスト。
+        アドレスは `normalize_addr` に渡すため、IPv6 の 4 要素タプル等も
+        あり得るので `tuple[Any, ...]` で返す
+
+    Raises:
+        asyncio.CancelledError: 呼び出し元のタスクがキャンセルされた場合
+    """
+    if not sockets:
+        return []
+    if len(sockets) == 1:
+        result = await recv_datagram(sockets[0], timeout)
+        if result is None:
+            return []
+        return [(result[0], result[1], sockets[0])]
+
+    tasks = {asyncio.create_task(recv_datagram(sock, timeout)): sock for sock in sockets}
+    try:
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    except asyncio.CancelledError:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+    # 待機を解除したタスクの完了を待つ (add_reader の登録解除を確実にする)
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
+
+    received: list[tuple[bytes, tuple[Any, ...], socket.socket]] = []
+    for task in done:
+        result = task.result()
+        if result is not None:
+            received.append((result[0], result[1], tasks[task]))
+    return received
 
 
 async def send_pending_packets(
