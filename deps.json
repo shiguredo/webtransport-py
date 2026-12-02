@@ -8,7 +8,7 @@
     "url": "https://github.com/ngtcp2/nghttp3"
   },
   "nghttp2": {
-    "ref": "98de0420a782548be2c09492788a1d51da8b51c6",
+    "ref": "6e3a2ced9ba3e5f0e3152e81dd4b4557832a692c",
     "url": "https://github.com/nghttp2/nghttp2-v2"
   },
   "aws-lc": {
