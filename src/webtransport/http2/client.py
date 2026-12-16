@@ -14,6 +14,14 @@ from webtransport.webtransport_ext import http2 as http2_low
 # 持つ。C++ 側の値を変える場合はここも合わせて更新すること
 _MAX_PYTHON_INPUT_BYTES = 1024 * 1024
 
+# 接続断と TLS 終了処理中の失敗を表す例外
+#
+# close() と並行して受信しているとき、close_notify の送受信後にピアから
+# アプリケーションデータが届くと ssl.SSLError
+# (APPLICATION_DATA_AFTER_CLOSE_NOTIFY や RECORD_LAYER_FAILURE) になる。
+# 接続終了の一環として扱い、生の ssl.SSLError を run() から漏らさない
+_TRANSPORT_ERRORS = (ConnectionError, ssl.SSLError)
+
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
@@ -142,6 +150,9 @@ class Client:
                 self._running = False
         except TimeoutError:
             pass
+        except _TRANSPORT_ERRORS:
+            # 接続断や TLS 終了処理中の失敗は接続終了として扱う
+            self._running = False
 
     async def connect(self) -> bool:
         """サーバーに接続する
@@ -284,7 +295,14 @@ class Client:
 
         while self._running:
             await self._receive()
-            await self._send_pending()
+            if not self._running:
+                break
+            try:
+                await self._send_pending()
+            except _TRANSPORT_ERRORS:
+                # 送信待ちの書き込み中に接続が切れた場合も接続終了として扱う
+                self._running = False
+                break
 
             while True:
                 event = self._connection.next_event()

@@ -1,9 +1,38 @@
 """webtransport.http2 高レベル API テスト"""
 
 import asyncio
+import ssl
 import time
 
 import pytest
+
+# TLS 層を迂回して流し込む壊れた TLS レコード
+# (application_data を名乗るが、本体が 0 埋めで TLS レコードとして解釈できない)
+_BROKEN_TLS_RECORD = b"\x17\x03\x03\x00\x10" + b"\x00" * 16
+
+
+def _send_broken_tls_record(writer: asyncio.StreamWriter) -> None:
+    """TLS 層を迂回し、生ソケットから壊れた TLS レコードを送る
+
+    生ソケットを複製して直接書くため、SSL 層による暗号化やレコード分割を
+    受けずにピアへ届き、ピアの TLS 層はレコード解析に失敗する。
+    """
+    raw_socket = writer.get_extra_info("socket")
+    if raw_socket is None:
+        raise RuntimeError("the stream is not backed by a socket")
+    duplicated_socket = raw_socket.dup()
+    try:
+        duplicated_socket.sendall(_BROKEN_TLS_RECORD)
+    finally:
+        duplicated_socket.close()
+
+
+def _server_port(server: asyncio.Server) -> int:
+    """待ち受け中のサーバーが使っているポートを返す"""
+    sockets = server.sockets
+    if not sockets:
+        raise RuntimeError("the server is not listening")
+    return int(sockets[0].getsockname()[1])
 
 
 def test_import_server_client():
@@ -538,6 +567,78 @@ async def test_client_run_exits_on_close(test_certificates):
     assert run_task.done() is True
 
     await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_client_run_exits_on_tls_record_error(test_certificates):
+    """Client.run() が受信中の TLS レコードエラーを接続終了として扱うことを確認する
+
+    同時クローズ時にピアが close_notify の後へアプリケーションデータを送ると、
+    reader.read() から ssl.SSLError (APPLICATION_DATA_AFTER_CLOSE_NOTIFY など) が
+    発生する。ここでは実ソケットと実 TLS を使い、ピアが壊れた TLS レコードを
+    送り込んで、run() が生の ssl.SSLError を漏らさず終了することを再現する。
+    """
+    from webtransport.http2 import Client
+
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(
+        test_certificates["certfile"],
+        test_certificates["keyfile"],
+    )
+    server_context.set_alpn_protocols(["h2"])
+
+    # ピアがクライアントの HTTP/2 接続前言を受け取ったことを知らせる
+    peer_ready = asyncio.Event()
+    # テスト本体からピアへ壊れた TLS レコードの送出を指示する
+    send_broken_record = asyncio.Event()
+    # ピアが壊れた TLS レコードを送り終えたことを知らせる
+    broken_record_sent = asyncio.Event()
+    # テスト終了までピアの接続を開いたままにするための合図
+    peer_release = asyncio.Event()
+
+    async def on_peer_connection(
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        try:
+            # クライアントの HTTP/2 接続前言と SETTINGS を受け取ってから
+            # クライアントの run() が受信待ちに入るのを待つ
+            await asyncio.wait_for(reader.read(65535), timeout=5.0)
+            peer_ready.set()
+            await asyncio.wait_for(send_broken_record.wait(), timeout=5.0)
+            _send_broken_tls_record(writer)
+            broken_record_sent.set()
+            await asyncio.wait_for(peer_release.wait(), timeout=5.0)
+        finally:
+            writer.close()
+
+    peer_server = await asyncio.start_server(
+        on_peer_connection,
+        "127.0.0.1",
+        0,
+        ssl=server_context,
+    )
+    client = Client(
+        host="127.0.0.1",
+        port=_server_port(peer_server),
+        verify_peer=False,
+    )
+    await client.connect()
+    run_task = asyncio.create_task(client.run())
+    try:
+        await asyncio.wait_for(peer_ready.wait(), timeout=5.0)
+        send_broken_record.set()
+        await asyncio.wait_for(broken_record_sent.wait(), timeout=5.0)
+        # ssl.SSLError を接続終了として扱わない実装ではここで例外になる。
+        # TLS レコードエラーを接続終了として扱えば例外なしで完了する
+        await asyncio.wait_for(run_task, timeout=3.0)
+        assert run_task.done() is True
+    finally:
+        send_broken_record.set()
+        peer_release.set()
+        await client.close()
+        peer_server.close()
+        await peer_server.wait_closed()
 
 
 @pytest.mark.asyncio
