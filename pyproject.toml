@@ -1,5 +1,5 @@
 [build-system]
-requires = ["scikit-build-core~=1.1.1", "nanobind~=3.1.0"]
+requires = ["scikit-build-core~=1.2.1", "nanobind~=3.1.0"]
 build-backend = "scikit_build_core.build"
 
 [project]
@@ -33,7 +33,7 @@ dev = [
   { include-group = "example" },
   { include-group = "build" },
   # 実ブラウザ (Chromium) を使った WebTransport E2E テスト用
-  "playwright~=1.65.0",
+  "playwright~=1.66.1",
   "pytest-playwright~=0.10.0",
 ]
 test = [
@@ -46,7 +46,7 @@ test = [
 example = ["structlog"]
 # make develop (--no-build-isolation) 用。build-system.requires と揃える
 build = [
-  "scikit-build-core~=1.1.1",
+  "scikit-build-core~=1.2.1",
   "nanobind~=3.1.0",
 ]
 
