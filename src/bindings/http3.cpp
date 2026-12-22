@@ -1507,12 +1507,17 @@ void bind_http3(nb::module_& m) {
   http3_m.def(
       "parse_priority",
       [](const std::string& value) -> std::optional<std::pair<uint32_t, bool>> {
-        // nghttp3 のパーサは対象の構造体を初期化しないため、デフォルト
-        // (urgency=3 / incremental=false) で初期化してからパースする
-        // (RFC 9218 のデフォルト適用と同じ挙動)
-        nghttp3_pri pri = {NGHTTP3_DEFAULT_URGENCY, 0};
-        int rv = nghttp3_pri_parse_priority(
-            &pri, reinterpret_cast<const uint8_t*>(value.data()), value.size());
+        // nghttp3_pri_parse_priority は非推奨 (nghttp3 1.20.0 で
+        // nghttp3_pri_parse_priority2 が追加された)。priority2 は対象の
+        // 構造体を初期化しないため、デフォルト (urgency=3 /
+        // incremental=false) で初期化し、不正な u / i の値は ini へ
+        // フォールバックする (RFC 9218 Section 4.1 の「不正値は無視する」を
+        // 実装した挙動)
+        const nghttp3_pri ini = {NGHTTP3_DEFAULT_URGENCY, 0};
+        nghttp3_pri pri = ini;
+        int rv = nghttp3_pri_parse_priority2(
+            &pri, &ini, reinterpret_cast<const uint8_t*>(value.data()),
+            value.size());
         if (rv != 0) {
           return std::nullopt;
         }

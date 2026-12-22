@@ -834,6 +834,8 @@ def next_event() -> Event | None
 
 `receive_stream_data` / `receive_datagram` / `send_stream_data` / `send_datagram` は生の入力が 1 MiB 超なら `ValueError` を送出する (C++ 側へのコピー前のローカル検査。高レベル `Client` / `Server` の `send_stream_data` / `send_datagram` も同じ上限を持つ)。上限はバイト列の長さで数えるため、受信側は Quarter Stream ID (データグラム) やストリーム種別とセッション ID (ストリーム) を含むワイヤ長で判定し、送信側はペイロード長で判定する。ワイヤ長にヘッダが加わる受信側の方が厳しくなる。
 
+`reject_session` は `status_code` が 200-599 の範囲外なら `ValueError` を送出する (1xx は中間応答であり拒否応答ではない。RFC 9110 Section 15.2)。クライアントは 1xx 中間応答を無視して最終応答を待ち、最終応答が非 2xx の場合のみ SESSION_REJECTED を発火する。
+
 ### HTTP/3 (`http3.Connection`)
 
 `h3.Session` と同様に QUIC 層と `receive_stream_data()` / `get_streams_to_send()` で結線する。
@@ -884,7 +886,7 @@ def set_max_client_streams_bidi(max_streams: int) -> None  # サーバー (リ�
 def next_event() -> Event | None
 ```
 
-モジュール関数 `parse_priority(value: str) -> tuple[int, bool] | None` は RFC 9218 の Priority ヘッダー値を (urgency, incremental) にパースする。
+モジュール関数 `parse_priority(value: str) -> tuple[int, bool] | None` は RFC 9218 の Priority ヘッダー値を (urgency, incremental) にパースする。out-of-range の urgency と boolean でない incremental は RFC 9218 Section 4.1 に従い無視され、デフォルト値 (3, False) になる。辞書として解釈できない値は None になる。
 
 ### HTTP/2 (`http2.Connection`)
 

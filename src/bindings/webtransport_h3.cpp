@@ -458,10 +458,11 @@ nghttp3_ssize H3Session::read_from_nghttp3(int64_t stream_id,
 
 void H3Session::handle_read_error(int64_t stream_id, nghttp3_ssize consumed) {
   // WT_CLOSE_SESSION 関連のストリームエラー検知時の分離処理:
-  // - NGHTTP3_ERR_H3_MESSAGE_ERROR かつ CONNECT ストリームは、WT_CLOSE_SESSION
-  //   の Application Error Message が 1024 バイト超 (または 4 バイト未満の
-  //   不正な長さ) の経路 (draft-17 Section 6 の MUST: H3_MESSAGE_ERROR
-  //   でのストリームリセット)。コールバックは発火していないため
+  // - NGHTTP3_ERR_WT_MESSAGE_ERROR (以前の nghttp3 は
+  //   NGHTTP3_ERR_H3_MESSAGE_ERROR を返していた) かつ CONNECT ストリームは、
+  //   WT_CLOSE_SESSION の Application Error Message が 1024 バイト超
+  //   (または 4 バイト未満の不正な長さ) の経路 (draft-17 Section 6 の MUST:
+  //   H3_MESSAGE_ERROR でのストリームリセット)。コールバックは発火していないため
   //   session_ids_ に残存しており、リセット処理はここで行う。ストリーム
   //   エラーであり接続エラーではないため Error イベントは積まない
   // - recv_wt_close_session_cb で検知した不正 UTF-8 は保留され、コールバック
@@ -470,7 +471,8 @@ void H3Session::handle_read_error(int64_t stream_id, nghttp3_ssize consumed) {
   //   汎用の負値分岐と同じ挙動で積む (ストリームエラーが接続エラー風に
   //   通知されるが、高レベル層は接続クローズに直接作用しないため許容)
   bool wt_close_session_error = false;
-  if (consumed == NGHTTP3_ERR_H3_MESSAGE_ERROR &&
+  if ((consumed == NGHTTP3_ERR_H3_MESSAGE_ERROR ||
+       consumed == NGHTTP3_ERR_WT_MESSAGE_ERROR) &&
       session_ids_.count(stream_id) > 0) {
     handle_wt_close_session_error(stream_id);
     wt_close_session_error = true;
@@ -494,8 +496,9 @@ void H3Session::handle_read_error(int64_t stream_id, nghttp3_ssize consumed) {
   // 接続エラーは HTTP/3 のフレームレイヤエラー (H3_FRAME_ERROR 等) と
   // ライブラリ内部エラー (NOMEM 等) の両方を含むため、負値のうち
   // ストリームレベルのエラー (WT_CLOSE_SESSION の不正メッセージの
-  // リセット処理。NGHTTP3_ERR_H3_MESSAGE_ERROR と不正 UTF-8 検知由来の
-  // CALLBACK_FAILURE を含む) だけを除外し、それ以外は closed_ = true を
+  // リセット処理。NGHTTP3_ERR_H3_MESSAGE_ERROR /
+  // NGHTTP3_ERR_WT_MESSAGE_ERROR と不正 UTF-8 検知由来の CALLBACK_FAILURE
+  // を含む) だけを除外し、それ以外は closed_ = true を
   // 立てる (http3.cpp の Http3Connection / http2.cpp の
   // Http2Connection の負値時 closed_ と対称)。draft-17 Section 6 の
   // MUST はストリームのリセットのみを要求し、接続を継続すべきため
@@ -783,6 +786,56 @@ void H3Session::forget_pre_accept_session(int64_t session_id) {
   }
 }
 
+void H3Session::process_pending_wt_message_error_sessions() {
+  if (pending_wt_message_error_session_ids_.empty()) {
+    return;
+  }
+  std::set<int64_t> pending = std::move(pending_wt_message_error_session_ids_);
+  pending_wt_message_error_session_ids_.clear();
+  for (int64_t session_id : pending) {
+    if (session_ids_.count(session_id) == 0) {
+      // 既に終了済みのセッション (WT_CLOSE_SESSION の正常終了など) は
+      // 後始末済みのため何もしない
+      continue;
+    }
+    // nghttp3 は CONNECT ストリームを H3_MESSAGE_ERROR で abort し、WT セッション
+    // を CLOSED にしてデータストリームを WT_SESSION_GONE で abort 済みである
+    // (RESET_STREAM / STOP_SENDING イベントは nghttp3 のコールバックが積む)。
+    // nghttp3_conn_close_stream を呼ぶと conn_unlink_wt_session が同じデータ
+    // ストリームをもう一度 abort してイベントが重複するため、CONNECT ストリーム
+    // の削除は行わず、バインディング側の状態だけを後始末する。
+    // 受理時に submit した 2xx が未送信のまま残る場合があるため、書き込みを
+    // 停止して送出しないようにする (nghttp3 は送信キューからは消さないが、
+    // シャットダウン後はスケジュールされない)
+    if (conn_ != nullptr && !closed_) {
+      nghttp3_conn_shutdown_stream_write(conn_, session_id);
+    }
+    erase_session_streams(session_id);
+    pending_headers_.erase(session_id);
+    headers_guards_.erase(session_id);
+    bidi_frame_observers_.erase(session_id);
+    pending_qpack_blocked_fin_stream_ids_.erase(session_id);
+    pending_fin_session_ids_.erase(session_id);
+    pending_pre_accept_fin_session_ids_.erase(session_id);
+    pre_accept_fin_accepted_session_ids_.erase(session_id);
+    pending_stale_2xx_discard_session_ids_.erase(session_id);
+    stream_buffers_.erase(session_id);
+    shutdown_stream_ids_.erase(session_id);
+    held_server_bidi_fin_stream_ids_.erase(session_id);
+    session_ids_.erase(session_id);
+    accepted_session_ids_.erase(session_id);
+    forget_pre_accept_session(session_id);
+
+    // セッション終了を通知する (error_message は空)。draft-17 Section 6 の
+    // MUST (不正な Application Error Message は H3_MESSAGE_ERROR でリセット)
+    H3Event event;
+    event.type = H3EventType::SessionClosed;
+    event.session_id = session_id;
+    event.error_code = kH3MessageError;
+    push_event(std::move(event));
+  }
+}
+
 void H3Session::process_after_read(int64_t stream_id, bool fin) {
   // 受理前 FIN の検知 (サーバー側の CONNECT ストリームに限定)。
   // 受理前 FIN (サーバーが応答を送信する前に CONNECT ストリームが FIN で
@@ -858,6 +911,12 @@ void H3Session::process_after_read(int64_t stream_id, bool fin) {
       ++it;
     }
   }
+
+  // nghttp3 が不正な WT_CLOSE_SESSION カプセルを検知して CONNECT ストリームを
+  // H3_MESSAGE_ERROR で abort したセッションを後始末する (reset_stream_cb が
+  // 記録済み)。後続の FIN 経路の close_stream と二重にならないよう、先に
+  // 処理する
+  process_pending_wt_message_error_sessions();
 
   // end_stream コールバックで検知した CONNECT ストリームの FIN を処理する。
   // コールバック内で nghttp3 を再度呼ぶと再入になるため、検知したセッション
@@ -1723,6 +1782,15 @@ bool H3Session::accept_session(int64_t stream_id) {
   accepting_session_id_ = stream_id;
   rv = nghttp3_conn_server_confirm_wt_session(conn_, stream_id, UINT64_MAX);
   accepting_session_id_ = -1;
+
+  // confirm の処理中に受理前バッファの WT_CLOSE_SESSION カプセルが不正と
+  // 判定されると、nghttp3 は WT セッションを CLOSED にして CONNECT ストリーム
+  // を H3_MESSAGE_ERROR で abort する (nghttp3 1.20.0 以降は confirm が 0 を
+  // 返すため、reset_stream_cb の記録で検知する)
+  const bool wt_message_error_during_confirm =
+      pending_wt_message_error_session_ids_.count(stream_id) > 0;
+  process_pending_wt_message_error_sessions();
+
   if (rv != 0) {
     // 移行済みエントリを pending に戻す: 除去すると終了学習済みセッション
     // への送信ブロック (send_datagram / open_stream のメンバーシップ確認)
@@ -1742,16 +1810,27 @@ bool H3Session::accept_session(int64_t stream_id) {
     //   confirm の失敗へ合流する)
     // - 1024 バイト超 (および 4 バイト未満の不正な長さ) のカプセルは
     //   コールバック非発火のため保留は未設定で、confirm 自体が
-    //   NGHTTP3_ERR_H3_MESSAGE_ERROR で失敗する
+    //   NGHTTP3_ERR_WT_MESSAGE_ERROR (以前の nghttp3 は
+    //   NGHTTP3_ERR_H3_MESSAGE_ERROR) で失敗する
     // どちらも draft-17 Section 6 の MUST (H3_MESSAGE_ERROR でのリセット) を
     // 満たすため、当該セッション ID でリセット処理を実行する
     if (rv == NGHTTP3_ERR_H3_MESSAGE_ERROR ||
+        rv == NGHTTP3_ERR_WT_MESSAGE_ERROR ||
         pending_wt_close_session_error_session_id_.has_value()) {
       int64_t error_session_id =
           pending_wt_close_session_error_session_id_.value_or(stream_id);
       pending_wt_close_session_error_session_id_.reset();
       handle_wt_close_session_error(error_session_id);
     }
+    discard_stale_2xx();
+    return false;
+  }
+
+  if (wt_message_error_during_confirm) {
+    // 受理は試みたが、confirm 中に受理前バッファの WT_CLOSE_SESSION が不正と
+    // 判定されてセッションが閉じた (2xx は process_pending_wt_message_error_
+    // sessions が書き込みを停止して送出しない)。受理できなかったものとして
+    // false を返す
     discard_stale_2xx();
     return false;
   }
@@ -1789,6 +1868,20 @@ void H3Session::reject_session(int64_t stream_id, int status_code) {
   if (!conn_ || !is_server_) {
     return;
   }
+
+  // status_code を検証する: HTTP status code (RFC 9110 Section 15) として
+  // 意味を持つ 200-599 のみを許容する。1xx は中間応答であり拒否応答では
+  // ない (RFC 9110 Section 15.2)。また nghttp3_conn_submit_response は 1xx
+  // 応答を FIN 付きで送出するため、ピアの nghttp3 は最終応答を欠いた HTTP
+  // メッセージとして NGHTTP3_ERR_MALFORMED_HTTP_MESSAGING で接続を閉じる
+  // (nghttp3 の d4beb5d「Fix end_headers and end_trailers called with fin
+  // before cl check」)。誤用で接続を壊さないよう副作用の前に弾く。
+  // 例外は nanobind の既定翻訳で ValueError になる
+  if (status_code < 200 || status_code >= 600) {
+    throw std::invalid_argument(
+        "reject_session status_code must be in range 200-599");
+  }
+
   // QPACK ストリームがバインドされていない場合は何もしない
   // nghttp3 は tx.qenc が設定されていることを assert する
   if (qpack_encoder_stream_id_ < 0 || qpack_decoder_stream_id_ < 0) {
@@ -2817,7 +2910,12 @@ int H3Session::end_headers_cb(nghttp3_conn* conn,
     // SESSION_READY は 2xx 全般で発火する (高レベル Client.connect が
     // SESSION_READY を待つため。200 のみだった場合、201 等の 2xx 非 200
     // 応答で connect がハングした)
-    if (status[0] != '2') {
+    if (status[0] == '1') {
+      // 1xx 中間応答は最終応答ではない (RFC 9110 Section 15.2)。nghttp3 は
+      // 1xx を受信すると status_code を -1 に戻して最終応答を待つため
+      // (http_on_response_headers)、セッションの確立・拒否の判定をここでは
+      // 行わない。最終応答 (2xx または非 2xx) の受信で改めて判定する
+    } else if (status[0] != '2') {
       // 非 2xx 応答 (拒否・リダイレクト) ではセッションは確立されなかった
       // (draft-ietf-webtrans-http3-16 Section 3.2 では 2xx のみが確立)。
       // 楽観的送信 (Section 4) は応答受信までの許容であり、拒否後の送信は
@@ -2826,12 +2924,9 @@ int H3Session::end_headers_cb(nghttp3_conn* conn,
       // 成立しないため) ため end_stream コールバックが発火せず、既存の
       // FIN 経路では session_ids_ から削除されない。ここで session_ids_
       // から削除して、拒否されたセッション ID 宛の send_datagram /
-      // open_stream を塞ぐ。1xx 中間応答もこの分岐で削除する: 1xx は
-      // 確立応答ではなく (Section 3.2)、現在の依存 nghttp3 は 1xx 受信時
-      // に status_code を -1 へ戻して非 2xx として abort する (nghttp3
-      // が 1xx を中間応答として扱う更新が入った場合はこの削除の見直しが
-      // 必要)。SessionClosed は発火しない (一度も確立されていない
-      // セッションの終了通知という意味論が合わないため、黙って削除する)。
+      // open_stream を塞ぐ。SessionClosed は発火しない (一度も確立されて
+      // いないセッションの終了通知という意味論が合わないため、黙って
+      // 削除する)。
       // 拒否の通知は SessionRejected イベント (status_code 付き。h2 側の
       // SessionRejected と同じ構造) として push し、高レベル
       // Client.connect が False を返す根拠にする
@@ -2959,6 +3054,17 @@ int H3Session::reset_stream_cb(nghttp3_conn* conn,
   // ストリームを FIN で閉じる
   if (session->processing_ctrl_fin_stream_id_ == stream_id) {
     return 0;
+  }
+
+  // nghttp3 が不正な WT_CLOSE_SESSION カプセルを検知すると、WT セッションを
+  // CLOSED にして CONNECT ストリームを H3_MESSAGE_ERROR で abort する
+  // (nghttp3 1.20.0 以降は read_stream2 が正値を返すため負値分岐では検知
+  // できない)。コールバック内で nghttp3 を呼べないため記録だけ行い、
+  // read_stream2 または confirm から戻った後に
+  // process_pending_wt_message_error_sessions で後始末する
+  if (session->session_ids_.count(stream_id) > 0 &&
+      app_error_code == kH3MessageError) {
+    session->pending_wt_message_error_session_ids_.insert(stream_id);
   }
 
   H3Event event;
@@ -3093,10 +3199,12 @@ int H3Session::recv_wt_close_session_cb(nghttp3_conn* conn,
   // Application Error Message の不正検知 (draft-17 Section 6 の MUST:
   // 「If the Application Error Message exceeds 1024 bytes or is not valid
   // UTF-8, the receiver MUST reset the stream with code H3_MESSAGE_ERROR」)。
-  // 1024 バイト超過は nghttp3 が LENGTH 段階で NGHTTP3_ERR_H3_MESSAGE_ERROR
-  // を返すため、本コールバックが発火する前に弾かれる (ここに到達するのは
-  // 不正 UTF-8 のみ。msglen > 1024 は nghttp3 の実装変更で到達し得る防御的
-  // チェック)。検知した場合はコールバック内で nghttp3 を呼べない
+  // 1024 バイト超過 (および 4 バイト未満の不正な長さ) は nghttp3 が LENGTH
+  // 段階で NGHTTP3_ERR_WT_MESSAGE_ERROR (以前の nghttp3 は
+  // NGHTTP3_ERR_H3_MESSAGE_ERROR) を返すため、本コールバックが発火する前に
+  // 弾かれる (ここに到達するのは不正 UTF-8 のみ。msglen > 1024 は nghttp3 の
+  // 実装変更で到達し得る防御的チェック)。検知した場合はコールバック内で
+  // nghttp3 を呼べない
   // (再入防止) ため、セッション ID の保留と非 0 の戻りだけを行う。
   // 非 0 を返すと nghttp3 は NGHTTP3_ERR_CALLBACK_FAILURE を返し、nghttp3 の
   // デフォルトのセッションシャットダウン (WT_SESSION_GONE = 0x170D7B68 での

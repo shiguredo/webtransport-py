@@ -37,16 +37,16 @@ def _deliver_connect_request(client: h3.Session, server: h3.Session) -> None:
 
 @pytest.mark.parametrize(
     "status_code",
-    [103, 403, 302, 500],
-    ids=["informational", "forbidden", "redirect", "server_error"],
+    [403, 302, 500],
+    ids=["forbidden", "redirect", "server_error"],
 )
 def test_server_reject_non_2xx_removes_session_id(status_code: int) -> None:
     """非 2xx 拒否でサーバーの session_ids_ からセッション ID が削除されることを確認
 
-    1xx 中間応答も確立応答ではない (Section 3.2 では 2xx のみが確立)。
-    HTTP 上 1xx は最終応答として送出されないが、本テストは非 2xx 判定の
-    分岐 (status_code / 100 != 2) の検証のため reject_session に 1xx を
-    渡して分岐を確認する。削除後は get_session_ids() に現れない。
+    2xx のみがセッション確立である (draft-ietf-webtrans-http3-17 Section 3.2)。
+    削除後は get_session_ids() に現れない。1xx は中間応答であり拒否応答では
+    ないため reject_session は 200-599 以外を ValueError にする
+    (test_server_reject_invalid_status_code_raises で確認する)。
     """
     client, server = _create_session_pair()
     _deliver_connect_request(client, server)
@@ -58,6 +58,28 @@ def test_server_reject_non_2xx_removes_session_id(status_code: int) -> None:
 
     # session_ids_ から削除されている
     assert server.get_session_ids() == []
+
+
+def test_server_reject_invalid_status_code_raises() -> None:
+    """reject_session が 200-599 以外の status_code を ValueError にすることを確認
+
+    1xx は中間応答であり拒否応答ではない (RFC 9110 Section 15.2)。また
+    nghttp3_conn_submit_response は 1xx 応答を FIN 付きで送出するため、
+    ピアの nghttp3 は最終応答を欠いた HTTP メッセージとして接続を閉じる
+    (nghttp3 の d4beb5d「Fix end_headers and end_trailers called with fin
+    before cl check」)。誤用で接続を壊さないよう、副作用の前に ValueError に
+    する。3 桁未満と 600 以上も同様に拒否する。
+    """
+    client, server = _create_session_pair()
+    _deliver_connect_request(client, server)
+
+    for status_code in (103, 199, 600, 999):
+        with pytest.raises(ValueError):
+            server.reject_session(0, status_code)
+
+    # 例外の後もセッションは残り、応答は送出されない
+    assert server.get_session_ids() == [0]
+    assert all(stream_id != 0 for stream_id, _data, _fin in server.get_streams_to_send())
 
 
 def test_server_reject_2xx_keeps_session_id() -> None:

@@ -4,7 +4,7 @@
     "url": "https://github.com/ngtcp2/ngtcp2"
   },
   "nghttp3": {
-    "ref": "14623ca057c51c9a23019450b7bae2d91c9c9fe1",
+    "ref": "85cfc1bfacfec0af4f1ba8d9d3c15caede7b8f26",
     "url": "https://github.com/ngtcp2/nghttp3"
   },
   "nghttp2": {

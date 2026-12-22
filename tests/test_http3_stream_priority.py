@@ -246,12 +246,16 @@ def test_http3_parse_priority_values() -> None:
 def test_http3_parse_priority_invalid() -> None:
     """不正な Priority ヘッダー値の扱いを確認
 
-    RFC 9218 は out-of-range / unexpected type の無視を求めているが、
-    nghttp3 のパーサはエラーを返すため None になる。長さ 1 以外の
-    キーは未知パラメータとして無視されるため、デフォルト値を返す
+    RFC 9218 Section 4.1 は out-of-range の urgency と boolean でない
+    incremental を無視することを求める。nghttp3 1.20.0 で追加された
+    nghttp3_pri_parse_priority2 はこの仕様に従い、不正な値はデフォルト
+    (urgency=3 / incremental=false) へフォールバックする。長さ 1 以外の
+    キーも未知パラメータとして無視され、デフォルト値を返す
     """
-    assert http3.parse_priority("u=9") is None
-    assert http3.parse_priority("i=1") is None
+    assert http3.parse_priority("u=9") == (3, False)
+    assert http3.parse_priority("i=1") == (3, False)
+    # 不正な u は無視され、有効な i は反映される
+    assert http3.parse_priority("u=9, i") == (3, True)
     # 未知の単一キーのみの辞書はパースに成功し、デフォルトのまま返る
     assert http3.parse_priority("not-a-dictionary") == (3, False)
 

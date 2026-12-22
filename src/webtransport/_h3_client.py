@@ -706,8 +706,9 @@ class Client:
                 # 2xx 応答 (または非 2xx 拒否) を待つ (draft-16 Section 3.2 の
                 # 「From the client's perspective, a WebTransport session is
                 # established when the client receives a 2xx response」)。
-                # SESSION_READY (2xx 全般) で復帰し、SESSION_REJECTED (非 2xx。
-                # 1xx を含む) で WebTransportSessionRejectedError を送出する (h2 側の
+                # SESSION_READY (2xx 全般) で復帰し、SESSION_REJECTED (最終応答が
+                # 非 2xx。1xx 中間応答では発火しない。RFC 9110 Section 15.2) で
+                # WebTransportSessionRejectedError を送出する (h2 側の
                 # connect と同型)。SESSION_READY は run() のコールバック経路を
                 # 確保するため未配信バッファへ引き継ぐ
                 accepted = False

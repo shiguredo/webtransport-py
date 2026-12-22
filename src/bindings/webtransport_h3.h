@@ -805,6 +805,16 @@ class H3Session {
   // リセット処理・closed_ の設定を行う。呼び出し元は戻り値をそのまま返す
   void handle_read_error(int64_t stream_id, nghttp3_ssize consumed);
 
+  // nghttp3 が不正な WT_CLOSE_SESSION カプセルを検知して CONNECT ストリームを
+  // H3_MESSAGE_ERROR で abort したセッションを後始末する。nghttp3 1.20.0
+  // 以降はカプセルの長さ不正を内部で WT エラーとして扱い、WT セッションを
+  // CLOSED にしてデータストリームを WT_SESSION_GONE で abort したうえで
+  // CONNECT ストリームを H3_MESSAGE_ERROR でリセットする (read_stream2 は
+  // 正値を返す)。コールバック内で nghttp3 を呼べないため reset_stream_cb で
+  // 検知を記録し、read_stream2 または confirm から戻った後にこの関数で
+  // バインディング側のセッション状態を削除して SessionClosed を積む
+  void process_pending_wt_message_error_sessions();
+
   // 保留したサーバー側クライアント起動双方向ストリームの FIN のうち、
   // CONNECT ストリームではないと判定できたものを nghttp3 へ届ける。
   // ヘッダーが nghttp3 へ未投入 (QPACK デコードブロック中の保持を含む) の
@@ -842,6 +852,12 @@ class H3Session {
   // 1 回の read_stream2 呼び出しで処理されるストリームは 1 つだけのため、
   // 保留は高々 1 件である
   std::optional<int64_t> pending_wt_close_session_error_session_id_;
+
+  // nghttp3 が H3_MESSAGE_ERROR で abort した CONNECT ストリームのセッション ID。
+  // reset_stream_cb が記録し、process_pending_wt_message_error_sessions が
+  // 後始末する。1 回の read_stream2 呼び出しで処理されるセッションは高々 1 件
+  // だが、confirm と通常読み取りの両方から記録され得るため集合にする
+  std::set<int64_t> pending_wt_message_error_session_ids_;
 
   bool is_server_;
   H3SessionConfig config_;

@@ -183,11 +183,19 @@ def prop_accept_session_arbitrary(stream_id: int):
 )
 @settings(max_examples=100)
 def prop_reject_session_arbitrary(stream_id: int, status_code: int):
-    """任意のパラメータで reject_session してもクラッシュしない"""
+    """任意のパラメータで reject_session してもクラッシュしない
+
+    サーバー API は 200-599 以外の status_code を ValueError にする
+    (1xx は中間応答であり拒否応答ではないため。RFC 9110 Section 15.2)。
+    確立していないストリームや QPACK 未バインドのセッションは no-op になる。
+    """
     config = h3.Config()
     config.is_server = True
     session = h3.Session.create_server(config)
-    session.reject_session(stream_id, status_code)
+    try:
+        session.reject_session(stream_id, status_code)
+    except ValueError:
+        pass
 
 
 # ========== open_stream の堅牢性テスト ==========

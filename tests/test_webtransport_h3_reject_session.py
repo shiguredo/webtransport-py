@@ -8,9 +8,24 @@ end_stream コールバックが発火せず、既存の FIN 経路では削除�
 """
 
 import pytest
-from conftest import _connect_session, _create_session_pair, _drain_events, _pump, _setup_connect
+from conftest import (
+    _connect_session,
+    _create_session_pair,
+    _drain_events,
+    _encode_varint,
+    _pump,
+    _setup_connect,
+)
 
 from webtransport import h3
+
+# QPACK 静的テーブル index 24 は :status 103 (RFC 9204 Appendix A)
+_QPACK_STATUS_103 = b"\x00\x00\xd8"
+
+
+def _encode_headers_frame(qpack_block: bytes) -> bytes:
+    """HEADERS フレーム (Type 0x01) のワイヤバイト列を組み立てる"""
+    return b"\x01" + _encode_varint(len(qpack_block)) + qpack_block
 
 
 @pytest.mark.parametrize(
@@ -127,29 +142,67 @@ def test_client_non_2xx_response_no_session_closed_event(status_code: int) -> No
     assert all(event.type != h3.EventType.SESSION_CLOSED for event in _drain_events(client))
 
 
-def test_client_response_103_session_removed() -> None:
-    """1xx 中間応答でもセッション ID が削除されることを確認
+def test_client_1xx_intermediate_response_keeps_session() -> None:
+    """1xx 中間応答ではセッション ID を削除せず最終応答を待つことを確認
 
-    draft-ietf-webtrans-http3-17 Section 3.2 では 2xx のみがセッション確立
-    であり、1xx は確立応答ではない。現在の依存 nghttp3 は 1xx 中間応答を
-    受信すると status_code を -1 へ戻して非 2xx として CONNECT ストリーム
-    を abort する (nghttp3 が 1xx を中間応答として扱う更新が入った場合は
-    この挙動の見直しが必要)。本テストは修正前実装では失敗する (修正前は
-    1xx で何も起きずセッション ID が残る) ため、1xx が削除経路に含まれる
-    ことを検証する。
+    1xx は中間応答であり最終応答ではない (RFC 9110 Section 15.2)。nghttp3 は
+    1xx を受信すると status_code を -1 に戻して最終応答を待つ。バインディングは
+    1xx を拒否として扱わず、セッション ID を残す。1xx の後に届いた最終応答
+    (403) で初めてセッションを拒否する (draft-ietf-webtrans-http3-17
+    Section 3.2 の「2xx 応答を受信したときにセッションが確立される」)。
     """
     client, server = _create_session_pair()
     assert client.connect(0, "https://localhost/webtransport") is True
     headers = _setup_connect(client, server, 0)
     server.receive_stream_data(0, headers, False)
 
-    # サーバーが 103 (1xx 中間応答) で応答する
-    server.reject_session(0, 103)
-    _pump(server, client)
+    # 103 中間応答の HEADERS フレームを FIN なしで注入する
+    client.receive_stream_data(0, _encode_headers_frame(_QPACK_STATUS_103), False)
 
-    # 1xx でもセッション ID は削除され、SessionClosed は発火しない
+    # セッション ID は残り、SESSION_REJECTED も SessionClosed も発火しない
+    assert client.get_session_ids() == [0]
+    events = _drain_events(client)
+    assert all(event.type != h3.EventType.SESSION_REJECTED for event in events)
+    assert all(event.type != h3.EventType.SESSION_CLOSED for event in events)
+    assert client.is_closed() is False
+
+    # 最終応答 (403) を受信するとセッション ID は削除される
+    server.reject_session(0, 403)
+    _pump(server, client)
     assert client.get_session_ids() == []
-    assert all(event.type != h3.EventType.SESSION_CLOSED for event in _drain_events(client))
+    rejected_events = [
+        event for event in _drain_events(client) if event.type == h3.EventType.SESSION_REJECTED
+    ]
+    assert len(rejected_events) == 1
+    assert rejected_events[0].status_code == 403
+
+
+def test_client_1xx_with_fin_is_connection_error() -> None:
+    """1xx 中間応答の直後に FIN で終端されたストリームは接続エラーになることを確認
+
+    1xx は中間応答であり最終応答が必須である (RFC 9110 Section 15.2)。
+    nghttp3 はフィールドセクションの終端で fin を受け取った場合に HTTP
+    メッセージの完全性を検証し (nghttp3 の d4beb5d「Fix end_headers and
+    end_trailers called with fin before cl check」)、1xx の後に最終応答を
+    欠いたまま終端されると NGHTTP3_ERR_MALFORMED_HTTP_MESSAGING (-107) を
+    返す。クライアントは接続エラーとして ERROR イベント (107) を積み closed
+    になる。1xx 応答を FIN 付きで送出する reject_session(103) は誤用であり、
+    バインディングは 200-599 以外の status_code を ValueError にする。
+    """
+    client, server = _create_session_pair()
+    assert client.connect(0, "https://localhost/webtransport") is True
+    headers = _setup_connect(client, server, 0)
+    server.receive_stream_data(0, headers, False)
+
+    # 103 中間応答の HEADERS フレームを FIN 付きで注入する
+    client.receive_stream_data(0, _encode_headers_frame(_QPACK_STATUS_103), True)
+
+    assert client.is_closed() is True
+    events = _drain_events(client)
+    error_events = [event for event in events if event.type == h3.EventType.ERROR]
+    assert len(error_events) == 1
+    assert error_events[0].error_code == 107
+    assert error_events[0].error_message == "ERR_MALFORMED_HTTP_MESSAGING"
 
 
 def test_client_response_201_session_kept_until_fin() -> None:
@@ -245,20 +298,25 @@ def test_client_non_2xx_rejected_event_includes_status_code() -> None:
     assert rejected_events[0].status_code == 403
 
 
-def test_client_1xx_rejected_event_status_code() -> None:
-    """1xx 応答でも SESSION_REJECTED イベントに status_code が含まれることを確認
+def test_client_1xx_then_final_response_rejected_event_status_code() -> None:
+    """1xx 中間応答の後の最終応答で SESSION_REJECTED の status_code が確定することを確認
 
-    現在の依存 nghttp3 は 1xx を非 2xx として abort するため、SessionRejected
-    (status_code = 1xx の値) が発火する (h2 側とは 1xx の扱いが異なる既知の
-    差分)。高レベル Client.connect が False を返す根拠になる。
+    1xx は SESSION_REJECTED を発火させず、最終応答 (403) の status_code が
+    SESSION_REJECTED イベントに載る。高レベル Client.connect が False を
+    返す根拠になる。
     """
     client, server = _create_session_pair()
     assert client.connect(0, "https://localhost/webtransport") is True
     headers = _setup_connect(client, server, 0)
     server.receive_stream_data(0, headers, False)
 
-    # サーバーが 103 で応答する
-    server.reject_session(0, 103)
+    # 103 中間応答の HEADERS フレームを FIN なしで注入する
+    client.receive_stream_data(0, _encode_headers_frame(_QPACK_STATUS_103), False)
+    # 1xx では SESSION_REJECTED は発火しない
+    assert all(event.type != h3.EventType.SESSION_REJECTED for event in _drain_events(client))
+
+    # 最終応答 (403) で SESSION_REJECTED (status_code 403) が発火する
+    server.reject_session(0, 403)
     _pump(server, client)
 
     assert client.get_session_ids() == []
@@ -266,4 +324,4 @@ def test_client_1xx_rejected_event_status_code() -> None:
         event for event in _drain_events(client) if event.type == h3.EventType.SESSION_REJECTED
     ]
     assert len(rejected_events) == 1
-    assert rejected_events[0].status_code == 103
+    assert rejected_events[0].status_code == 403

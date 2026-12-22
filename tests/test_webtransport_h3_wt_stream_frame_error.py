@@ -49,14 +49,17 @@ def _get_headers_frame() -> bytes:
     return b"\x01" + _encode_varint(len(block)) + block
 
 
-def _wt_stream_frame(payload: bytes = b"") -> bytes:
+def _wt_stream_frame(payload: bytes = b"", session_id: int = 0) -> bytes:
     """WT_STREAM の誤配置検出に必要な先頭バイト列を組み立てる
 
     実際の WT_STREAM はシグナルの後にセッション ID が続くが、誤配置の
-    判定はシグナルの位置だけで決まる。ここでは観測が長さ varint として
-    読むバイト列も付けて、フレームヘッダーとして解釈できる形にする。
+    判定はシグナルの位置だけで決まる。セッション ID は既定で 0 (クライアント
+    起動双方向ストリームの有効な ID。draft-ietf-webtrans-http3-17 Section 4)
+    とする。nghttp3 1.20.0 以降は無効なセッション ID の WT_STREAM を
+    H3_ID_ERROR の接続エラーにするため、先頭フレームとしての受理を検証する
+    テストが ID の妥当性で失敗しないようにする。
     """
-    return _WT_STREAM_SIGNAL + _encode_varint(len(payload)) + payload
+    return _WT_STREAM_SIGNAL + _encode_varint(session_id) + payload
 
 
 def _error_codes(events: list[h3.Event]) -> list[int]:
@@ -92,7 +95,13 @@ def test_wt_stream_after_connect_headers_is_frame_unexpected() -> None:
 
 
 def test_wt_stream_as_first_frame_is_allowed() -> None:
-    """双方向ストリームの最初のフレームの WT_STREAM は拒否しない"""
+    """双方向ストリームの最初のフレームの WT_STREAM は拒否しない
+
+    セッション ID 0 はクライアント起動双方向ストリームの ID として有効である
+    (draft-ietf-webtrans-http3-17 Section 4)。無効な ID を使うと、位置の判定
+    ではなく ID の検証 (H3_ID_ERROR) で接続が閉じるため、このテストは有効な
+    ID で位置の判定のみを検証する。
+    """
     _client, server = _create_session_pair()
 
     server.receive_stream_data(4, _wt_stream_frame(b"xx"), False)
